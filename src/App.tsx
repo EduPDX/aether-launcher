@@ -24,7 +24,7 @@ export interface Server {
   profileId: string;
   dir: string;
   username: string;
-  /** Memória máxima da JVM em MB. Ausente = padrão (4 GB). */
+  /** Memória máxima da JVM em MB. Ausente = automático, decidido no Rust pelo nº de mods. */
   memoryMb?: number;
   /** Nome amigável (o do servidor, quando conhecido). */
   label?: string;
@@ -217,7 +217,7 @@ const STATE_LABEL: Record<string, string> = {
 
 const PLAY_STAGE: Record<string, string> = {
   java: "Java", meta: "Versão", client: "Minecraft", libraries: "Bibliotecas",
-  assets: "Recursos do jogo", forge: "Forge", launch: "Abrindo",
+  assets: "Recursos do jogo", forge: "Loader de mods", launch: "Abrindo",
   running: "Jogo iniciado", closed: "Jogo encerrado",
 };
 
@@ -766,6 +766,7 @@ function EmptyState({ icon, title, description }: { icon: IconName; title: strin
 }
 
 const LAUNCHER_CHANGELOG: { v: string; t: string }[] = [
+  { v: "0.4.21", t: "Servidores NeoForge: o launcher agora instala o NeoForge e abre o jogo com os mods; se o loader do servidor não for suportado, avisa em vez de abrir o Minecraft puro. Modpacks grandes ganham mais memória automaticamente" },
   { v: "0.4.20", t: "\"No servidor agora\" virou dois cartões: Servidor (estado, arquivos, Sincronizar/Verificar) em cima e Jogadores online com rostos maiores embaixo, preenchendo da esquerda para a direita" },
   { v: "0.4.19", t: "Rosto (skin) dos jogadores na lista de online, no lugar da letra inicial — cai na inicial se o jogador não tiver skin" },
   { v: "0.4.18", t: "Prévia dos ícones no formato do cartão de tema (só a grade), mais enxuta" },
@@ -1534,10 +1535,10 @@ function SettingsSection({ server, preset, onPreset, onPatch, autojoin, onAutojo
       {cat === "java" && (
         <div className="setting" style={{ paddingTop: 0 }}>
           <div className="set-row">
-            <div className="txt"><h5>Memória do jogo</h5><p>Quanto o Minecraft pode usar de RAM. 4–8 GB serve à maioria dos servidores com mods.</p></div>
+            <div className="txt"><h5>Memória do jogo</h5><p>Quanto o Minecraft pode usar de RAM. No automático são 4 GB, ou até 8 GB em modpacks com 300 mods ou mais.</p></div>
             <div className="ctl" style={{ display: "flex", alignItems: "center", gap: 12, minWidth: 240 }}>
               <input aria-label="Memória do jogo em GB" type="range" min={1} max={16} step={0.5} value={memGb} onChange={(e) => onPatch({ memoryMb: Math.round(Number(e.target.value) * 1024) })} />
-              <b className="tnum" style={{ whiteSpace: "nowrap" }}>{memGb.toFixed(1)} GB</b>
+              <b className="tnum" style={{ whiteSpace: "nowrap" }}>{server.memoryMb ? `${memGb.toFixed(1)} GB` : "automático"}</b>
             </div>
           </div>
           <div className="set-row">

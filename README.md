@@ -26,7 +26,7 @@ diferença.
    mudou. Em pastas marcadas como gerenciadas, remove o que sobrou de versões
    antigas; fora delas não apaga nada do jogador.
 2. **Instala o Java** — detecta se falta e busca o Temurin pela API da Adoptium.
-3. **Instala o Forge** — roda o instalador oficial quando a versão pedida não
+3. **Instala o Forge ou o NeoForge** — roda o instalador oficial quando a versão pedida não
    está presente.
 4. **Abre o jogo** — monta o classpath, extrai os natives, resolve os argumentos
    e inicia o Minecraft já pronto para entrar no servidor.
