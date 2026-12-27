@@ -1,4 +1,4 @@
-//! "Jogar": garante Java + vanilla + Forge + assets e inicia o jogo.
+//! "Jogar": garante Java + vanilla + Forge/NeoForge + assets e inicia o jogo.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -8,7 +8,7 @@ use serde::Serialize;
 use tauri::Emitter;
 
 use crate::{app_data, client, fetch_manifest, java, minecraft, JAVA_MAJOR_DEFAULT};
-use minecraft::{collect_libraries, download_to, fetch_json};
+use minecraft::{collect_libraries, download_to, fetch_json, ModLoader};
 
 #[derive(Serialize, Clone)]
 struct PlayProgress {
@@ -23,6 +23,26 @@ fn emit(app: &tauri::AppHandle, stage: &str, detail: &str, done: usize, total: u
         "play-progress",
         PlayProgress { stage: stage.into(), detail: detail.into(), done, total },
     );
+}
+
+/// Memória da JVM quando o jogador não escolheu um valor.
+///
+/// 4 GB fixos matavam modpack grande ainda carregando: com 452 mods o jogo
+/// morria com `OutOfMemoryError` antes do menu. O teto de 60% da RAM existe
+/// para o Windows não ir para o disco e travar tudo num PC de 8 GB.
+fn default_memory_mb(mods: usize, total_ram_mb: u64) -> u32 {
+    const BASE: u64 = 4096;
+    let wanted = if mods >= 300 { 8192 } else { BASE };
+    wanted.min(total_ram_mb * 6 / 10).max(BASE) as u32
+}
+
+fn count_mods(game_dir: &Path) -> usize {
+    std::fs::read_dir(game_dir.join("mods")).map_or(0, |entries| {
+        entries
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("jar")))
+            .count()
+    })
 }
 
 async fn ensure_vanilla(
@@ -129,34 +149,35 @@ async fn ensure_vanilla(
     Ok(version)
 }
 
-async fn ensure_forge(
+async fn ensure_loader(
     app: &tauri::AppHandle,
     http: &reqwest::Client,
     game_dir: &Path,
     java_exe: &Path,
     mc: &str,
-    forge: &str,
+    loader: ModLoader,
+    loader_version: &str,
 ) -> Result<serde_json::Value, String> {
-    let id = minecraft::forge_version_id(mc, forge);
+    let id = loader.version_id(mc, loader_version);
+    let label = loader.label();
     let vjson_path = game_dir.join("versions").join(&id).join(format!("{id}.json"));
     if !vjson_path.is_file() {
-        emit(app, "forge", &format!("instalando Forge {forge} (pode demorar)"), 0, 0);
-        let installer = game_dir
-            .join(".aether-cache")
-            .join(format!("forge-{mc}-{forge}-installer.jar"));
-        download_to(http, &minecraft::forge_installer_url(mc, forge), &installer, None)
+        emit(app, "forge", &format!("instalando {label} {loader_version} (pode demorar)"), 0, 0);
+        let installer =
+            game_dir.join(".aether-cache").join(loader.installer_name(mc, loader_version));
+        download_to(http, &loader.installer_url(mc, loader_version), &installer, None)
             .await
             .map_err(|e| e.to_string())?;
         let (java2, inst2, dir2) =
             (java_exe.to_path_buf(), installer.clone(), game_dir.to_path_buf());
         tauri::async_runtime::spawn_blocking(move || {
-            minecraft::run_forge_installer(&java2, &inst2, &dir2)
+            minecraft::run_loader_installer(&java2, &inst2, &dir2)
         })
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
         if !vjson_path.is_file() {
-            return Err(format!("instalador do Forge não gerou {id}.json"));
+            return Err(format!("instalador do {label} não gerou {id}.json"));
         }
     }
     serde_json::from_str(&std::fs::read_to_string(&vjson_path).map_err(|e| e.to_string())?)
@@ -189,6 +210,19 @@ pub async fn play(
         "o servidor ainda não publicou a versão do jogo — peça ao admin para republicar o perfil",
     )?;
     let mc = game.minecraft.ok_or("manifesto sem versão do Minecraft")?;
+    // Antes de baixar o jogo: se não dá para abrir com os mods, avisa já.
+    let loader = match ModLoader::from_manifest(game.loader.as_deref())
+        .map_err(|e| e.to_string())?
+    {
+        Some(loader) => {
+            let version = game.loader_version.ok_or(format!(
+                "o servidor não informou a versão do {} — peça ao admin para republicar o perfil",
+                loader.label()
+            ))?;
+            Some((loader, version))
+        }
+        None => None,
+    };
 
     let vanilla = ensure_vanilla(&app, &http, &game_dir, &mc).await?;
 
@@ -212,22 +246,22 @@ pub async fn play(
         }
     };
     let java_exe = PathBuf::from(&java_info.path);
-    let (version, version_id) = match (game.loader.as_deref(), game.loader_version) {
-        (Some("forge"), Some(forge)) => {
-            let fjson = ensure_forge(&app, &http, &game_dir, &java_exe, &mc, &forge).await?;
-            for lib in collect_libraries(&fjson) {
+    let (version, version_id) = match loader {
+        Some((loader, lv)) => {
+            let ljson = ensure_loader(&app, &http, &game_dir, &java_exe, &mc, loader, &lv).await?;
+            for lib in collect_libraries(&ljson) {
                 let dest = game_dir.join("libraries").join(&lib.path);
                 download_to(&http, &lib.url, &dest, lib.sha1.as_deref())
                     .await
                     .map_err(|e| e.to_string())?;
             }
-            let id = fjson["id"]
+            let id = ljson["id"]
                 .as_str()
-                .unwrap_or(&minecraft::forge_version_id(&mc, &forge))
+                .unwrap_or(&loader.version_id(&mc, &lv))
                 .to_string();
-            (minecraft::merge_versions(&vanilla, &fjson), id)
+            (minecraft::merge_versions(&vanilla, &ljson), id)
         }
-        _ => (vanilla.clone(), mc.clone()),
+        None => (vanilla.clone(), mc.clone()),
     };
 
     emit(&app, "launch", "montando o jogo", 0, 0);
@@ -272,7 +306,12 @@ pub async fn play(
         ),
     ]);
 
-    let mut args: Vec<String> = vec![format!("-Xmx{}M", memory_mb.unwrap_or(4096))];
+    let memory_mb = memory_mb.unwrap_or_else(|| {
+        let mut sys = sysinfo::System::new();
+        sys.refresh_memory();
+        default_memory_mb(count_mods(&game_dir), sys.total_memory() / 1024 / 1024)
+    });
+    let mut args: Vec<String> = vec![format!("-Xmx{memory_mb}M")];
     let jvm_args = minecraft::resolve_arguments(version.pointer("/arguments/jvm"), &vars);
     if jvm_args.is_empty() {
         args.push("-cp".into());
@@ -368,5 +407,23 @@ fn read_tail(path: &std::path::Path, lines: usize) -> String {
             all[start..].join("\n")
         }
         Err(_) => "(não foi possível ler o log do jogo)".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_memory_mb;
+
+    #[test]
+    fn modpack_grande_ganha_mais_memoria() {
+        assert_eq!(default_memory_mb(452, 32_000), 8192);
+        assert_eq!(default_memory_mb(176, 32_000), 4096);
+    }
+
+    #[test]
+    fn padrao_respeita_a_ram_do_pc() {
+        assert_eq!(default_memory_mb(452, 12_000), 7200);
+        // Nunca abaixo do que o launcher sempre usou.
+        assert_eq!(default_memory_mb(452, 6_000), 4096);
     }
 }

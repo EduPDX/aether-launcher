@@ -1,8 +1,8 @@
 //! Minecraft installation and launch pipeline.
 //!
 //! Vanilla: Mojang version manifest → version JSON → client jar,
-//! libraries (rule-filtered) and assets. Forge: official installer run in
-//! `--installClient` mode, then the forge version JSON (inheritsFrom) is
+//! libraries (rule-filtered) and assets. Forge/NeoForge: official installer
+//! run in `--installClient` mode, then its version JSON (inheritsFrom) is
 //! merged over vanilla. Finally the JVM/game argument templates are
 //! resolved and the game is spawned.
 
@@ -23,8 +23,10 @@ pub enum McError {
     Network(String),
     #[error("versão do Minecraft não encontrada: {0}")]
     VersionNotFound(String),
-    #[error("instalador do Forge falhou: {0}")]
-    ForgeInstall(String),
+    #[error("instalador do loader de mods falhou: {0}")]
+    LoaderInstall(String),
+    #[error("este launcher ainda não instala o loader \"{0}\"")]
+    UnsupportedLoader(String),
     #[error("resposta malformada: {0}")]
     BadData(String),
     #[error("erro de E/S: {0}")]
@@ -401,20 +403,75 @@ pub fn extract_natives(
     Ok(count)
 }
 
-// ------------------------------------------------------------------ forge --
+// -------------------------------------------------------- forge / neoforge --
 
-pub fn forge_version_id(mc: &str, forge: &str) -> String {
-    format!("{mc}-forge-{forge}")
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModLoader {
+    Forge,
+    NeoForge,
 }
 
-pub fn forge_installer_url(mc: &str, forge: &str) -> String {
-    format!(
-        "https://maven.minecraftforge.net/net/minecraftforge/forge/{mc}-{forge}/forge-{mc}-{forge}-installer.jar"
-    )
+/// Primeira e única versão em que o NeoForge saiu com o nome e a numeração do
+/// Forge (`net/neoforged/forge/1.20.1-47.1.x`).
+const NEOFORGE_LEGACY_MC: &str = "1.20.1";
+
+impl ModLoader {
+    /// Loader pedido pelo manifesto; `None` = o jogo abre sem loader.
+    ///
+    /// Loader desconhecido é erro, não vanilla: abrir sem ele fazia o jogo cair
+    /// só mais tarde, longe da causa.
+    pub fn from_manifest(name: Option<&str>) -> Result<Option<Self>, McError> {
+        match name.unwrap_or("").to_ascii_lowercase().as_str() {
+            // Paper usa plugins só no servidor: o jogador entra com o jogo puro.
+            "" | "vanilla" | "paper" => Ok(None),
+            "forge" => Ok(Some(Self::Forge)),
+            "neoforge" => Ok(Some(Self::NeoForge)),
+            other => Err(McError::UnsupportedLoader(other.to_string())),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Forge => "Forge",
+            Self::NeoForge => "NeoForge",
+        }
+    }
+
+    /// Id da versão que o instalador grava em `versions/`.
+    pub fn version_id(self, mc: &str, loader_version: &str) -> String {
+        match self {
+            Self::NeoForge if mc != NEOFORGE_LEGACY_MC => format!("neoforge-{loader_version}"),
+            _ => format!("{mc}-forge-{loader_version}"),
+        }
+    }
+
+    pub fn installer_name(self, mc: &str, loader_version: &str) -> String {
+        match self {
+            Self::NeoForge if mc != NEOFORGE_LEGACY_MC => {
+                format!("neoforge-{loader_version}-installer.jar")
+            }
+            _ => format!("forge-{mc}-{loader_version}-installer.jar"),
+        }
+    }
+
+    pub fn installer_url(self, mc: &str, loader_version: &str) -> String {
+        let name = self.installer_name(mc, loader_version);
+        match self {
+            Self::Forge => format!(
+                "https://maven.minecraftforge.net/net/minecraftforge/forge/{mc}-{loader_version}/{name}"
+            ),
+            Self::NeoForge if mc == NEOFORGE_LEGACY_MC => format!(
+                "https://maven.neoforged.net/releases/net/neoforged/forge/{mc}-{loader_version}/{name}"
+            ),
+            Self::NeoForge => format!(
+                "https://maven.neoforged.net/releases/net/neoforged/neoforge/{loader_version}/{name}"
+            ),
+        }
+    }
 }
 
-/// Runs the official Forge installer (`--installClient`). Blocking.
-pub fn run_forge_installer(
+/// Runs the official Forge/NeoForge installer (`--installClient`). Blocking.
+pub fn run_loader_installer(
     java_exe: &Path,
     installer: &Path,
     game_dir: &Path,
@@ -445,7 +502,7 @@ pub fn run_forge_installer(
             .rev()
             .collect::<Vec<_>>()
             .join("\n");
-        return Err(McError::ForgeInstall(tail));
+        return Err(McError::LoaderInstall(tail));
     }
     Ok(())
 }
@@ -470,6 +527,40 @@ mod tests {
         assert!(!rules_allow(Some(&feature_gated)));
 
         assert!(rules_allow(None));
+    }
+
+    #[test]
+    fn neoforge_uses_its_own_maven_and_version_id() {
+        let neo = ModLoader::from_manifest(Some("neoforge")).unwrap().unwrap();
+        assert_eq!(neo.version_id("1.21.1", "21.1.77"), "neoforge-21.1.77");
+        assert_eq!(
+            neo.installer_url("1.21.1", "21.1.77"),
+            "https://maven.neoforged.net/releases/net/neoforged/neoforge/21.1.77/neoforge-21.1.77-installer.jar"
+        );
+        // 1.20.1 ainda usava o nome do Forge, mas no maven do NeoForge.
+        assert_eq!(neo.version_id("1.20.1", "47.1.106"), "1.20.1-forge-47.1.106");
+        assert_eq!(
+            neo.installer_url("1.20.1", "47.1.106"),
+            "https://maven.neoforged.net/releases/net/neoforged/forge/1.20.1-47.1.106/forge-1.20.1-47.1.106-installer.jar"
+        );
+    }
+
+    #[test]
+    fn forge_paths_are_unchanged() {
+        let forge = ModLoader::from_manifest(Some("forge")).unwrap().unwrap();
+        assert_eq!(forge.version_id("1.20.1", "47.4.10"), "1.20.1-forge-47.4.10");
+        assert_eq!(
+            forge.installer_url("1.20.1", "47.4.10"),
+            "https://maven.minecraftforge.net/net/minecraftforge/forge/1.20.1-47.4.10/forge-1.20.1-47.4.10-installer.jar"
+        );
+    }
+
+    #[test]
+    fn unknown_loader_is_an_error_not_vanilla() {
+        // Regressão: NeoForge caía no ramo vanilla e o jogo abria sem os mods.
+        assert_eq!(ModLoader::from_manifest(None).unwrap(), None);
+        assert_eq!(ModLoader::from_manifest(Some("vanilla")).unwrap(), None);
+        assert!(ModLoader::from_manifest(Some("fabric")).is_err());
     }
 
     #[test]
